@@ -38,17 +38,25 @@ SCRIPT_URL="https://raw.githubusercontent.com/onlyghb/snode/main/node.sh"
 REALITY_DEFAULT_PORT=33441
 
 # Reality 内置借用 SNI 候选 (TLS 1.3 + H2)
+# 筛选标准: TLS 1.3 + H2 + X25519, 首页不跨域跳转, 国内未被墙且国内用户不走大陆 CDN;
+# 分散在几家 CDN, VPS 恰好在 AWS 时能命中同 ASN
 DEFAULT_SNI_LIST=(
-    "steamcdn-a.akamaihd.net" # Steam CDN (Akamai)
-    "www.hkex.com.hk"        # HK Stock Exchange (HK Local)
-    "www.singaporeair.com"   # Singapore Airlines
-    "downloadmirror.intel.com" # Intel Download Mirror
-    "d1.awsstatic.com"       # AWS Static Assets CDN
-    "gsp-ssl.ls.apple.com"   # Apple Maps/Location API
-    "is1-ssl.mzstatic.com"   # Apple App Store Assets
-    "assets-www.xbox.com"    # Xbox Web Assets CDN
-    "www.nvidia.com"         # Nvidia
-    "www.cisco.com"          # Cisco
+    "www.cisco.com"            # Akamai
+    "www.intel.com"            # Akamai
+    "www.arm.com"              # Akamai
+    "www.ea.com"               # Akamai
+    "www.nvidia.com"           # Akamai
+    "www.hkex.com.hk"          # Akamai
+    "www.singaporeair.com"     # Akamai
+    "steamcdn-a.akamaihd.net"  # Akamai
+    "assets-www.xbox.com"      # Akamai
+    "d1.awsstatic.com"         # CloudFront (AWS)
+    "downloadmirror.intel.com" # CloudFront (AWS)
+    "www.asus.com"             # CloudFront (AWS)
+    "www.logitech.com"         # CloudFront (AWS)
+    "www.python.org"           # Fastly
+    "www.nintendo.com"         # Fastly
+    "gsp-ssl.ls.apple.com"     # Apple
 )
 
 ADS_RULESET_URL="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
@@ -931,7 +939,7 @@ scan_same_dc_sni() {
     wait
     printf "\r%-40s\r" " " >&2
 
-    local cands d addr resolved r out matched
+    local cands d addr resolved r matched
     cands=$(cat "${tmpd}"/* 2>/dev/null | awk '!seen[$1]++' | head -n 30 || true)
     rm -rf "${tmpd}"
     while read -r d addr; do
@@ -943,10 +951,7 @@ scan_same_dc_sni() {
             if [[ "${r}" == "${prefix}."* ]]; then matched=1; fi
         done
         (( matched == 1 )) || continue
-        # 以该域名为 SNI 再握一次: 证书链有效且匹配域名, 并支持 TLS 1.3 + H2
-        out=$(timeout 3 openssl s_client -connect "${d}:443" -servername "${d}" -verify_hostname "${d}" \
-            -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)
-        [[ "${out}" == *"Verify return code: 0 (ok)"* && "${out}" == *"ALPN protocol: h2"* ]] || continue
+        sni_usable "${d}" || continue
         SNI_SAME_DC["${d}"]="${addr}"
         SCANNED_SNI_LIST+=("${d}")
     done <<< "${cands}"
@@ -958,15 +963,31 @@ scan_same_dc_sni() {
     fi
 }
 
-# 串行 TLS 1.3 握手测速 (并发会因 fork+CPU 抢占让测量虚高, 串行更准)
-# 排序: 同机房 > 同 ASN > 其他, 同一档内按延迟升序; 结果存到全局数组 SORTED_SNI_LIST
+# 候选是否满足 Reality 目标要求: TLS 1.3 + X25519 + H2, 证书有效且匹配域名
+sni_usable() {
+    local d="$1" out
+    out=$(timeout 3 openssl s_client -connect "${d}:443" -servername "${d}" -verify_hostname "${d}" \
+        -tls1_3 -groups X25519 -alpn h2 </dev/null 2>/dev/null || true)
+    [[ "${out}" == *"Verify return code: 0 (ok)"* && "${out}" == *"ALPN protocol: h2"* ]]
+}
+
+# 纯 TCP + TLS 握手耗时 (ms): 扣掉 DNS, 不受 HTTP 响应快慢影响; 握手失败输出空
+sni_handshake_ms() {
+    local d="$1" t_dns="" t_tls=""
+    read -r t_dns t_tls < <(curl -sI -o /dev/null --tlsv1.3 --connect-timeout 3 --max-time 3 \
+        -w '%{time_namelookup} %{time_appconnect}\n' "https://${d}/" 2>/dev/null || true) || true
+    awk -v a="${t_dns:-0}" -v b="${t_tls:-0}" 'BEGIN { if (b > 0) printf "%d", (b - a) * 1000 }'
+}
+
+# 串行测速 (并发会因 fork+CPU 抢占让测量虚高)
+# 排序: 同机房 > 同 ASN > 其他, 同一档内按握手延迟升序; 结果存到全局数组 SORTED_SNI_LIST
 SORTED_SNI_LIST=()
 test_sni_latency() {
     local sites=("$@")
     local total=${#sites[@]}
     local vps_asn
     vps_asn=$(server_asn)
-    log "TLS 1.3 握手测速 (${total} 个候选, 单个超时 2s, 串行)..."
+    log "TLS 1.3 + H2 握手测速 (${total} 个候选, 单个超时 3s, 串行)..."
     if [[ -n "${vps_asn}" ]]; then
         log "本机 ${vps_asn}, 与之相同 ASN 的候选会排在前面"
     else
@@ -974,19 +995,15 @@ test_sni_latency() {
     fi
 
     local results=()
-    local d t1 t2 ms i=0 rank tag dip dasn
+    local d ms i=0 rank tag dip dasn
     for d in "${sites[@]}"; do
         i=$((i+1))
         printf "\r  %d/%d  %-46s" "${i}" "${total}" "${d}" >&2
-        t1=$(date +%s%3N)
-        local curl_ok=0
-        if timeout 2 curl -Is -o /dev/null --connect-timeout 2 "https://${d}"; then
-            curl_ok=1
+        ms=""
+        if sni_usable "${d}"; then
+            ms=$(sni_handshake_ms "${d}")
         fi
-        if [[ ${curl_ok} -eq 1 ]] && timeout 2 openssl s_client -connect "${d}:443" -servername "${d}" -tls1_3 \
-            </dev/null 2>/dev/null | grep -q "Verify return code: 0 (ok)"; then
-            t2=$(date +%s%3N)
-            ms=$((t2 - t1))
+        if [[ -n "${ms}" ]]; then
             # 测完延迟再查 ASN, 避免把查询耗时算进握手延迟
             rank=2; tag="-"
             if [[ -n "${SNI_SAME_DC[${d}]:-}" ]]; then
@@ -1026,7 +1043,7 @@ test_sni_latency() {
     done <<< "${sorted}"
     while read -r status _ m_s tg dom; do
         if [[ "${status}" == "FAIL" ]]; then
-            printf "  ${YELLOW}--${PLAIN}) %-44s ${RED}timeout / TLS 1.3 失败${PLAIN}\n" "${dom}"
+            printf "  ${YELLOW}--${PLAIN}) %-44s ${RED}不可达 / 不满足 TLS1.3+H2+X25519${PLAIN}\n" "${dom}"
         fi
     done <<< "${sorted}"
 
